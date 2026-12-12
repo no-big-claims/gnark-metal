@@ -1,0 +1,7 @@
+Gnark Metal third-party notices
+
+The gnark and gnark-crypto modules and the gnark fork are distributed under
+the Apache License 2.0. Copyright Consensys Software Inc. and contributors.
+https://github.com/Consensys/gnark
+https://github.com/Consensys/gnark-crypto
+https://github.com/p4u/gnark

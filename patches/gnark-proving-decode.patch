@@ -1,0 +1,303 @@
+--- a/constraint/marshal.go
++++ b/constraint/marshal.go
+@@ -5,8 +5,11 @@
+ 	"encoding/binary"
+ 	"errors"
+ 	"reflect"
+-
++	"runtime"
++
++	"github.com/consensys/gnark/constraint/solver"
+ 	"github.com/consensys/gnark/internal/backend/ioutils"
++	"github.com/consensys/gnark/internal/gkr/gkrinfo"
+ 	"github.com/fxamacker/cbor/v2"
+ 	"golang.org/x/sync/errgroup"
+ )
+@@ -65,6 +68,16 @@
+ // This is not meant to be called directly since the constraint.System is embedded in
+ // a "curve-typed" system (e.g. bls12-381.system)
+ func (system *System) FromBytes(data []byte) (int, error) {
++	return system.fromBytes(data, false)
++}
++
++// FromBytesForProving deserializes the fields required to solve and prove an
++// existing constraint system while omitting proof-irrelevant source metadata.
++func (system *System) FromBytesForProving(data []byte) (int, error) {
++	return system.fromBytes(data, true)
++}
++
++func (system *System) fromBytes(data []byte, provingOnly bool) (int, error) {
+ 	if len(data) < headerLen {
+ 		return 0, errors.New("invalid data length")
+ 	}
+@@ -73,7 +86,11 @@
+ 	h := new(header)
+ 	h.fromBytes(data)
+ 
+-	if len(data) < headerLen+int(h.levelsLen)+int(h.instructionsLen)+int(h.calldataLen)+int(h.bodyLen) {
++	rem := uint64(len(data) - headerLen)
++	if h.levelsLen > rem ||
++		h.instructionsLen > rem-h.levelsLen ||
++		h.calldataLen > rem-h.levelsLen-h.instructionsLen ||
++		h.bodyLen > rem-h.levelsLen-h.instructionsLen-h.calldataLen {
+ 		return 0, errors.New("invalid data length")
+ 	}
+ 
+@@ -102,9 +119,38 @@
+ 		return 0, err
+ 	}
+ 	decoder := dm.NewDecoder(bytes.NewReader(data[headerLen+h.levelsLen+h.instructionsLen+h.calldataLen : headerLen+h.levelsLen+h.instructionsLen+h.calldataLen+h.bodyLen]))
+-
+-	if err := decoder.Decode(&system); err != nil {
+-		return 0, err
++	if provingOnly {
++		var body struct {
++			GnarkVersion        string
++			ScalarField         string
++			Type                SystemType
++			Blueprints          []Blueprint
++			NbConstraints       int
++			NbInternalVariables int
++			Public              []string
++			Secret              []string
++			MHintsDependencies  map[solver.HintID]string
++			CommitmentInfo      Commitments
++			GkrInfo             gkrinfo.StoringInfo
++		}
++		if err := decoder.Decode(&body); err != nil {
++			return 0, err
++		}
++		system.GnarkVersion = body.GnarkVersion
++		system.ScalarField = body.ScalarField
++		system.Type = body.Type
++		system.Blueprints = body.Blueprints
++		system.NbConstraints = body.NbConstraints
++		system.NbInternalVariables = body.NbInternalVariables
++		system.Public = body.Public
++		system.Secret = body.Secret
++		system.MHintsDependencies = body.MHintsDependencies
++		system.CommitmentInfo = body.CommitmentInfo
++		system.GkrInfo = body.GkrInfo
++	} else {
++		if err := decoder.Decode(&system); err != nil {
++			return 0, err
++		}
+ 	}
+ 
+ 	if err := system.CheckSerializationHeader(); err != nil {
+@@ -318,16 +364,113 @@
+ }
+ 
+ func (system *System) calldataFromBytes(buf []byte) error {
++	if len(buf) < 8 {
++		return errors.New("invalid calldata header")
++	}
+ 	calldataLen := binary.LittleEndian.Uint64(buf[:8])
++	buf = buf[8:]
++	if calldataLen > uint64(len(buf)) {
++		return errors.New("invalid calldata length")
++	}
++	if calldataLen == 0 {
++		if len(buf) != 0 {
++			return errors.New("trailing calldata bytes")
++		}
++		system.CallData = make([]uint32, 0)
++		return nil
++	}
++	if buf[len(buf)-1]&0x80 != 0 {
++		return errors.New("truncated calldata varint")
++	}
++	workers := runtime.GOMAXPROCS(0)
++	if workers < 2 || len(buf) < 1<<20 {
++		system.CallData = make([]uint32, calldataLen)
++		for i := uint64(0); i < calldataLen; i++ {
++			v, n := binary.Uvarint(buf[:min(len(buf), binary.MaxVarintLen32)])
++			if n <= 0 || v > uint64(^uint32(0)) {
++				return errors.New("invalid calldata")
++			}
++			system.CallData[i] = uint32(v)
++			buf = buf[n:]
++		}
++		if len(buf) != 0 {
++			return errors.New("trailing calldata bytes")
++		}
++		return nil
++	}
++
++	// A varint ends at every byte whose high bit is clear. Split the encoded
++	// byte stream, count terminators in parallel to derive disjoint output
++	// ranges, then decode each terminating varint independently. This retains
++	// the canonical on-disk format while removing the serial startup bottleneck.
++	if workers > 64 {
++		workers = 64
++	}
++	counts := make([]uint64, workers)
++	var countGroup errgroup.Group
++	for worker := range workers {
++		countGroup.Go(func() error {
++			start := len(buf) * worker / workers
++			end := len(buf) * (worker + 1) / workers
++			var count uint64
++			for _, value := range buf[start:end] {
++				if value&0x80 == 0 {
++					count++
++				}
++			}
++			counts[worker] = count
++			return nil
++		})
++	}
++	if err := countGroup.Wait(); err != nil {
++		return err
++	}
++	offsets := make([]uint64, workers+1)
++	for worker, count := range counts {
++		offsets[worker+1] = offsets[worker] + count
++	}
++	if offsets[workers] != calldataLen {
++		return errors.New("invalid calldata length")
++	}
++
+ 	system.CallData = make([]uint32, calldataLen)
+-	buf = buf[8:]
+-	for i := uint64(0); i < calldataLen; i++ {
+-		v, n := binary.Uvarint(buf[:min(len(buf), binary.MaxVarintLen64)])
+-		if n <= 0 {
+-			return errors.New("invalid calldata")
+-		}
+-		system.CallData[i] = uint32(v)
+-		buf = buf[n:]
++	var decodeGroup errgroup.Group
++	for worker := range workers {
++		decodeGroup.Go(func() error {
++			start := len(buf) * worker / workers
++			end := len(buf) * (worker + 1) / workers
++			output := offsets[worker]
++			for position := start; position < end; position++ {
++				if buf[position]&0x80 != 0 {
++					continue
++				}
++				first := position
++				for first > 0 && buf[first-1]&0x80 != 0 {
++					first--
++					if position-first >= binary.MaxVarintLen32 {
++						return errors.New("invalid calldata varint")
++					}
++				}
++				var value uint64
++				var shift uint
++				for index := first; index <= position; index++ {
++					value |= uint64(buf[index]&0x7f) << shift
++					shift += 7
++				}
++				if value > uint64(^uint32(0)) {
++					return errors.New("calldata value exceeds uint32")
++				}
++				system.CallData[output] = uint32(value)
++				output++
++			}
++			if output != offsets[worker+1] {
++				return errors.New("invalid calldata partition")
++			}
++			return nil
++		})
++	}
++	if err := decodeGroup.Wait(); err != nil {
++		return err
+ 	}
+ 	return nil
+ }
+--- a/constraint/bn254/marshal.go
++++ b/constraint/bn254/marshal.go
+@@ -9,6 +9,8 @@
+ 	"encoding/binary"
+ 	"fmt"
+ 	"io"
++	"math"
++	"os"
+ 
+ 	"github.com/blang/semver/v4"
+ )
+@@ -52,6 +54,16 @@
+ 
+ // ReadFrom attempts to decode R1CS from io.Reader using cbor
+ func (cs *system) ReadFrom(r io.Reader) (int64, error) {
++	return cs.readFrom(r, false)
++}
++
++// ReadFromForProving decodes an R1CS while omitting proof-irrelevant source
++// metadata. The canonical serialized artifact is not modified.
++func (cs *system) ReadFromForProving(r io.Reader) (int64, error) {
++	return cs.readFrom(r, true)
++}
++
++func (cs *system) readFrom(r io.Reader, provingOnly bool) (int64, error) {
+ 	var totalLen uint64
+ 	if err := binary.Read(r, binary.LittleEndian, &totalLen); err != nil {
+ 		return 0, err
+@@ -72,11 +84,51 @@
+ 		return 0, fmt.Errorf("unsupported gnark version %d.%d.%d", major, minor, patch)
+ 	}
+ 
+-	data := make([]byte, totalLen)
+-	if _, err := io.ReadFull(r, data); err != nil {
++	if totalLen > math.MaxInt-32 {
++		return 0, fmt.Errorf("invalid R1CS length")
++	}
++	// Regular files and in-memory readers expose their remaining length. Check
++	// it before allocating. For streams, grow only as bytes actually arrive.
++	var available int64 = -1
++	switch source := r.(type) {
++	case *os.File:
++		info, err := source.Stat()
++		if err != nil {
++			return 0, err
++		}
++		if info.Mode().IsRegular() {
++			pos, err := source.Seek(0, io.SeekCurrent)
++			if err != nil {
++				return 0, err
++			}
++			available = info.Size() - pos
++		}
++	case interface{ Len() int }:
++		available = int64(source.Len())
++	}
++	var data []byte
++	var err error
++	if available >= 0 {
++		if int64(totalLen) > available {
++			return 0, io.ErrUnexpectedEOF
++		}
++		data = make([]byte, totalLen)
++		_, err = io.ReadFull(r, data)
++	} else {
++		data, err = io.ReadAll(io.LimitReader(r, int64(totalLen)))
++		if err == nil && uint64(len(data)) != totalLen {
++			err = io.ErrUnexpectedEOF
++		}
++	}
++	if err != nil {
+ 		return 0, err
+ 	}
+-	n, err := cs.System.FromBytes(data)
++	var n int
++	if provingOnly {
++		n, err = cs.System.FromBytesForProving(data)
++	} else {
++		n, err = cs.System.FromBytes(data)
++	}
+ 	if err != nil {
+ 		return 0, err
+ 	}
+--- a/constraint/bn254/coeff.go
++++ b/constraint/bn254/coeff.go
+@@ -59,7 +59,7 @@
+ 	ctLen := binary.LittleEndian.Uint64(buf[:8])
+ 	buf = buf[8:]
+ 
+-	if uint64(len(buf)) < ctLen*fr.Bytes {
++	if len(buf)%fr.Bytes != 0 || uint64(len(buf)/fr.Bytes) != ctLen {
+ 		return errors.New("invalid buffer size")
+ 	}
+ 	ct.Coefficients = make([]fr.Element, ctLen)
